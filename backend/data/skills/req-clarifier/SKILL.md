@@ -152,4 +152,4 @@ description: >-
 
 ## 6. 示例
 
-详细示例见 `assets/学城文档草稿.md`，evals 测试用例见 `evals/evals.json`（7个测试用例覆盖模糊输入、完整输入、多需求等场景）。
+详细示例见 `assets/usage-guide.md`，evals 测试用例见 `evals/evals.json`（7个测试用例覆盖模糊输入、完整输入、多需求等场景）。

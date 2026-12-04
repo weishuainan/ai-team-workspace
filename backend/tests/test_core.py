@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 
 _database_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -36,6 +37,8 @@ from app.main import (
     extract_project_file_text,
     project_file_context,
     model_error_code,
+    normalized_oidc_username,
+    oidc_profile,
     retryable_model_error,
     require_project_manager,
     require_project_member,
@@ -150,6 +153,14 @@ class AgentRuntimeSafetyTests(unittest.TestCase):
 
 
 class LocalAccountTests(unittest.TestCase):
+    def test_public_auth_config_describes_enabled_methods_without_secrets(self):
+        with TestClient(app) as client:
+            response = client.get("/auth/config")
+        self.assertEqual(response.status_code, 200)
+        configuration = response.json()["data"]
+        self.assertTrue(configuration["local_login_enabled"])
+        self.assertNotIn("client_secret", configuration)
+
     def test_register_login_session_and_logout(self):
         username = "account-test-user"
         with TestClient(app) as client:
@@ -171,6 +182,34 @@ class LocalAccountTests(unittest.TestCase):
         encrypted = encrypt_model_api_key("sk-test-secret")
         self.assertNotIn("sk-test-secret", encrypted)
         self.assertEqual(decrypt_model_api_key(encrypted), "sk-test-secret")
+
+    def test_oidc_profile_requires_a_stable_subject_and_verified_email(self):
+        profile = oidc_profile({"sub": "subject-1", "email": "User@Example.com", "email_verified": True, "preferred_username": "OIDC User", "name": "OIDC 用户"})
+        self.assertEqual(profile["email"], "user@example.com")
+        self.assertEqual(normalized_oidc_username(profile["username"], profile["subject"]), "oidc-user")
+        with self.assertRaises(ValueError):
+            oidc_profile({"email": "user@example.com", "email_verified": True})
+        with self.assertRaises(ValueError):
+            oidc_profile({"sub": "subject-2", "email": "user@example.com", "email_verified": False})
+
+    def test_oidc_callback_provisions_account_and_creates_session(self):
+        class FakeOidcClient:
+            async def authorize_access_token(self, request):
+                return {"userinfo": {"sub": "oidc-flow-subject", "email": "oidc-flow@example.net", "email_verified": True, "preferred_username": "oidc-flow", "name": "OIDC Flow"}}
+
+        with (
+            patch("app.main.OIDC_ENABLED", True),
+            patch("app.main.OIDC_ISSUER", "https://id.example.net"),
+            patch("app.main.OIDC_ALLOWED_EMAIL_DOMAINS", set()),
+            patch("app.main.OIDC_AUTO_CREATE_USERS", True),
+            patch("app.main.oauth.create_client", return_value=FakeOidcClient()),
+            TestClient(app) as client,
+        ):
+            response = client.get("/auth/oidc/callback", follow_redirects=False)
+            self.assertEqual(response.status_code, 302)
+            self.assertIn("auth=success", response.headers["location"])
+            self.assertIn("ai_team_session", response.cookies)
+            self.assertEqual(client.get("/auth/me").json()["data"]["auth_provider"], "oidc")
 
     def test_model_rate_limit_has_stable_error_code(self):
         class GatewayRateLimit(Exception):

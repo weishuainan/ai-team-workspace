@@ -2,7 +2,7 @@
 
 ## 一、Skill 概述
 
-req-clarifier 是为 AI 产运协作工作台（2026 Hackathon 项目）设计的「需求澄清」Agent Skill。它位于 Idea 提交后、需求洞察 Agent 分析前的预处理环节，核心职责是从用户提交的模糊需求描述中识别缺失的关键信息，生成结构化澄清卡片，帮助用户快速补全信息后流转至下游 Agent。
+req-clarifier 是为 AI Team Workspace 设计的「需求澄清」Agent Skill。它位于 Idea 提交后、需求洞察 Agent 分析前的预处理环节，核心职责是从用户提交的模糊需求描述中识别缺失的关键信息，生成结构化澄清卡片，帮助用户快速补全信息后流转至下游 Agent。
 
 ## 二、解决的问题
 

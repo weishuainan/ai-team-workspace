@@ -1,10 +1,12 @@
 # AI 产运协作工作台
 
-## 自托管账号
+## 可配置认证
 
-应用内置独立账号体系，无需连接任何企业身份服务。用户可以直接在登录页注册用户名、显示名称、邮箱和密码。密码使用带随机盐的 PBKDF2-SHA256 哈希保存，登录态使用 HttpOnly Cookie。
+应用支持三种模式：`local`、`oidc` 和 `mixed`。本地账号密码使用带随机盐的 PBKDF2-SHA256 哈希保存，登录态使用 HttpOnly Cookie。公开注册可以通过 `LOCAL_REGISTRATION_ENABLED=0` 关闭。
 
-生产环境必须设置稳定、足够长的 `JWT_SECRET`；修改该值会使现有登录会话失效。
+SSO 使用通用 OpenID Connect Discovery 和 Authorization Code Flow，可接入 Keycloak、Authentik、Okta、Auth0、Entra ID 等标准 IdP。外部身份以 `issuer + sub` 绑定本地用户，可选限制邮箱域名、禁止自动创建用户，或在明确信任 IdP 邮箱验证时开启同邮箱自动关联。完整变量见 `.env.example`。
+
+生产环境必须设置稳定、足够长的 `JWT_SECRET`；修改该值会使现有登录会话失效。`APP_ENV=production` 时服务会拒绝空值、示例值或过短的密钥。
 
 ## Agent Runtime
 

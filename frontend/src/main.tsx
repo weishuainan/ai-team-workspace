@@ -151,10 +151,13 @@ const fileTone = (file: Pick<ProjectFile, 'name' | 'mime_type'>) => {
   return 'document'
 }
 
-type UserInfo = { user_id?: string; username?: string; mis?: string; email?: string; name?: string; avatar_url?: string | null; auth_provider?: 'local' }
+type UserInfo = { user_id?: string; username?: string; mis?: string; email?: string; name?: string; avatar_url?: string | null; auth_provider?: 'local' | 'oidc' | 'development' }
+type AuthConfig = { mode: 'local' | 'oidc' | 'mixed'; local_login_enabled: boolean; local_registration_enabled: boolean; oidc_enabled: boolean; oidc_provider_name: string }
+const DEFAULT_AUTH_CONFIG: AuthConfig = { mode: 'local', local_login_enabled: true, local_registration_enabled: true, oidc_enabled: false, oidc_provider_name: '' }
 
 function App() {
   const [user, setUser] = useState<UserInfo | null | undefined>(undefined)
+  const [authConfig, setAuthConfig] = useState<AuthConfig>(DEFAULT_AUTH_CONFIG)
   const [projects, setProjects] = useState<Project[]>([])
   const [project, setProject] = useState<Project | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
@@ -203,10 +206,16 @@ function App() {
   }
 
   useEffect(() => {
-    resilientFetch(`${AUTH_BASE_URL}/auth/me`, { credentials: 'include' }, 5)
-      .then(response => response.ok ? response.json() : null)
-      .then(json => setUser(json?.data ?? null))
-      .catch(() => setUser(null))
+    Promise.all([
+      resilientFetch(`${AUTH_BASE_URL}/auth/config`, { credentials: 'include' }, 5)
+        .then(response => response.ok ? response.json() : null)
+        .then(json => json?.data || DEFAULT_AUTH_CONFIG)
+        .catch(() => DEFAULT_AUTH_CONFIG),
+      resilientFetch(`${AUTH_BASE_URL}/auth/me`, { credentials: 'include' }, 5)
+        .then(response => response.ok ? response.json() : null)
+        .then(json => json?.data ?? null)
+        .catch(() => null),
+    ]).then(([configuration, currentUser]) => { setAuthConfig(configuration); setUser(currentUser) })
   }, [])
 
   const logout = async () => {
@@ -390,7 +399,7 @@ await request(`/skills/${skill.id}`, { method: 'DELETE' }); await loadAgentSyste
   }
   // 登录态检测中，显示 loading
   if (user === undefined) return <div className="auth-loading"><div className="auth-loading-inner"><span className="auth-loading-dot" /><span className="auth-loading-dot" /><span className="auth-loading-dot" /></div></div>
-  if (user === null) return <SignedOutScreen onAuthenticated={setUser} />
+  if (user === null) return <SignedOutScreen config={authConfig} onAuthenticated={setUser} />
 
   if (!project) return <>{homeSection === 'agents'
     ? <AgentAdminHome agents={agentConfigurations} skills={skills} user={user} onHome={() => switchHomeSurface('projects', 'home')} onProjects={() => switchHomeSurface('projects', 'projects')} onCreate={() => setCreateOpen(true)} onUpload={uploadSkills} onSave={saveAgentConfiguration} onCreateAgent={createAgentConfiguration} onDeleteAgent={deleteAgentConfiguration} onArchive={archiveSkill} onNotice={setNotice} />
@@ -416,9 +425,20 @@ await request(`/skills/${skill.id}`, { method: 'DELETE' }); await loadAgentSyste
   </div>
 }
 
-function SignedOutScreen({ onAuthenticated }: { onAuthenticated: (user: UserInfo) => void }) {
+function SignedOutScreen({ config, onAuthenticated }: { config: AuthConfig; onAuthenticated: (user: UserInfo) => void }) {
   const [mode, setMode] = useState<'login' | 'register'>('login')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('auth') !== 'error') return ''
+    const detail = params.get('detail') || ''
+    const messages: Record<string, string> = {
+      OIDC_ACCOUNT_LINK_REQUIRED: '该邮箱已有本地账号，管理员需开启邮箱自动关联。',
+      OIDC_EMAIL_DOMAIN_NOT_ALLOWED: '你的邮箱域名不在允许范围内。',
+      OIDC_USER_PROVISIONING_DISABLED: '管理员未开启 SSO 用户自动创建。',
+      ACCOUNT_DISABLED: '账号已停用，请联系管理员。',
+    }
+    return messages[detail] || 'SSO 登录失败，请重试或联系管理员。'
+  })
   const [submitting, setSubmitting] = useState(false)
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); setSubmitting(true); setError('')
@@ -429,11 +449,12 @@ function SignedOutScreen({ onAuthenticated }: { onAuthenticated: (user: UserInfo
     try {
       const response = await fetch(`${AUTH_BASE_URL}/auth/${mode === 'login' ? 'login' : 'register'}`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(payload.detail === 'INVALID_CREDENTIALS' ? '用户名、邮箱或密码不正确' : payload.detail === 'USERNAME_OR_EMAIL_ALREADY_EXISTS' ? '用户名或邮箱已被注册' : '操作失败，请检查填写内容')
+      if (!response.ok) throw new Error(payload.detail === 'INVALID_CREDENTIALS' ? '用户名、邮箱或密码不正确' : payload.detail === 'USERNAME_OR_EMAIL_ALREADY_EXISTS' ? '用户名或邮箱已被注册' : payload.detail === 'LOCAL_REGISTRATION_DISABLED' ? '管理员已关闭公开注册' : '操作失败，请检查填写内容')
       onAuthenticated(payload.data)
     } catch (reason) { setError(reason instanceof Error ? reason.message : '网络连接失败') } finally { setSubmitting(false) }
   }
-  return <main className="signed-out-screen"><section className="signed-out-card auth-card" aria-labelledby="signed-out-title"><span className="signed-out-icon"><AppIcon size={42} /></span><p>AI TEAM</p><h1 id="signed-out-title">{mode === 'login' ? '登录你的工作台' : '创建一个新账号'}</h1><span>{mode === 'login' ? '使用用户名或邮箱继续。' : '注册后即可创建项目并配置自己的模型连接。'}</span><div className="auth-mode-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError('') }}>登录</button><button className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError('') }}>注册</button></div><form className="local-auth-form" onSubmit={submit}>{mode === 'login' ? <label>用户名或邮箱<input name="identifier" required autoComplete="username" /></label> : <><label>用户名<input name="username" required minLength={2} maxLength={64} pattern="[A-Za-z0-9._-]+" autoComplete="username" placeholder="仅支持字母、数字、点、横线和下划线" /></label><label>显示名称<input name="display_name" required maxLength={80} autoComplete="name" /></label><label>邮箱<input name="email" required type="email" autoComplete="email" /></label></>}<label>密码<input name="password" required type="password" minLength={mode === 'register' ? 8 : 1} maxLength={128} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>{error && <small className="auth-error">{error}</small>}<button className="primary-button" disabled={submitting}>{submitting ? '请稍候…' : mode === 'login' ? '登录' : '创建账号'}</button></form></section></main>
+  const title = config.local_login_enabled ? (mode === 'login' ? '登录你的工作台' : '创建一个新账号') : '使用组织账号登录'
+  return <main className="signed-out-screen"><section className="signed-out-card auth-card" aria-labelledby="signed-out-title"><span className="signed-out-icon"><AppIcon size={42} /></span><p>AI TEAM</p><h1 id="signed-out-title">{title}</h1><span>{mode === 'register' ? '注册后即可创建项目并配置自己的模型连接。' : config.oidc_enabled && !config.local_login_enabled ? '由你的组织身份提供方完成安全认证。' : '使用用户名、邮箱或组织账号继续。'}</span>{config.oidc_enabled && <button className="sso-login-button" onClick={() => window.location.assign(`${AUTH_BASE_URL}/auth/oidc/login`)}>使用 {config.oidc_provider_name || 'SSO'} 登录</button>}{config.oidc_enabled && config.local_login_enabled && <div className="auth-divider"><span>或使用本地账号</span></div>}{config.local_login_enabled && <>{config.local_registration_enabled && <div className="auth-mode-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError('') }}>登录</button><button className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError('') }}>注册</button></div>}<form className="local-auth-form" onSubmit={submit}>{mode === 'login' ? <label>用户名或邮箱<input name="identifier" required autoComplete="username" /></label> : <><label>用户名<input name="username" required minLength={2} maxLength={64} pattern="[A-Za-z0-9._-]+" autoComplete="username" placeholder="仅支持字母、数字、点、横线和下划线" /></label><label>显示名称<input name="display_name" required maxLength={80} autoComplete="name" /></label><label>邮箱<input name="email" required type="email" autoComplete="email" /></label></>}<label>密码<input name="password" required type="password" minLength={mode === 'register' ? 8 : 1} maxLength={128} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>{error && <small className="auth-error">{error}</small>}<button className="primary-button" disabled={submitting}>{submitting ? '请稍候…' : mode === 'login' ? '登录' : '创建账号'}</button></form></>}{error && !config.local_login_enabled && <small className="auth-error auth-error-standalone">{error}</small>}</section></main>
 }
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {

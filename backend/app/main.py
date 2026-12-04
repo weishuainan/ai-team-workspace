@@ -22,13 +22,15 @@ from xml.etree import ElementTree
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from authlib.integrations.starlette_client import OAuth, OAuthError
 from jose import JWTError, jwt
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, and_, create_engine, inspect, or_, select, text, update
+from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, UniqueConstraint, and_, create_engine, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from starlette.middleware.sessions import SessionMiddleware
 
 from dotenv import load_dotenv
 from app.model_gateway import MODEL_PROVIDERS, generate_text, provider_label, stream_text
@@ -83,11 +85,51 @@ AGENT_TASK_LEASE_SECONDS = 180
 AGENT_TASK_WORKER_ID = f"{os.getpid()}:{uuid4().hex[:8]}"
 MODEL_HEALTH_MAX_TOKENS = 256
 
+APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
 JWT_SECRET = os.environ.get("JWT_SECRET", secrets.token_hex(32))
 JWT_ALGORITHM = "HS256"
-JWT_EXPIRE_HOURS = 8
+JWT_EXPIRE_HOURS = max(1, min(int(os.environ.get("JWT_EXPIRE_HOURS", "8")), 24 * 30))
 SESSION_COOKIE = "ai_team_session"
-APP_FRONTEND_URL = os.environ.get("APP_FRONTEND_URL", "").rstrip("/")
+SESSION_COOKIE_DOMAIN = os.environ.get("SESSION_COOKIE_DOMAIN", "").strip() or None
+SESSION_COOKIE_SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "lax").strip().lower()
+if SESSION_COOKIE_SAMESITE not in {"lax", "strict", "none"}:
+    SESSION_COOKIE_SAMESITE = "lax"
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "1" if APP_ENV == "production" else "0").strip().lower() in {"1", "true", "yes", "on"}
+if SESSION_COOKIE_SAMESITE == "none" and not COOKIE_SECURE:
+    raise RuntimeError("SESSION_COOKIE_SAMESITE=none requires COOKIE_SECURE=1")
+APP_FRONTEND_URL = os.environ.get("APP_FRONTEND_URL", "http://localhost:5173").rstrip("/")
+CORS_ORIGINS = [origin.strip().rstrip("/") for origin in os.environ.get("CORS_ORIGINS", APP_FRONTEND_URL).split(",") if origin.strip()]
+
+AUTH_MODE = os.environ.get("AUTH_MODE", "local").strip().lower()
+if AUTH_MODE not in {"local", "oidc", "mixed"}:
+    raise RuntimeError("AUTH_MODE must be one of: local, oidc, mixed")
+LOCAL_LOGIN_ENABLED = AUTH_MODE in {"local", "mixed"} and os.environ.get("LOCAL_LOGIN_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
+LOCAL_REGISTRATION_ENABLED = LOCAL_LOGIN_ENABLED and os.environ.get("LOCAL_REGISTRATION_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
+OIDC_ENABLED = AUTH_MODE in {"oidc", "mixed"}
+OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "").strip().rstrip("/")
+OIDC_DISCOVERY_URL = os.environ.get("OIDC_DISCOVERY_URL", "").strip() or (f"{OIDC_ISSUER}/.well-known/openid-configuration" if OIDC_ISSUER else "")
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "").strip()
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "").strip()
+OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", "").strip()
+OIDC_SCOPES = os.environ.get("OIDC_SCOPES", "openid profile email").strip()
+OIDC_PROVIDER_NAME = os.environ.get("OIDC_PROVIDER_NAME", "Single Sign-On").strip() or "Single Sign-On"
+OIDC_USERNAME_CLAIM = os.environ.get("OIDC_USERNAME_CLAIM", "preferred_username").strip() or "preferred_username"
+OIDC_EMAIL_CLAIM = os.environ.get("OIDC_EMAIL_CLAIM", "email").strip() or "email"
+OIDC_NAME_CLAIM = os.environ.get("OIDC_NAME_CLAIM", "name").strip() or "name"
+OIDC_ALLOWED_EMAIL_DOMAINS = {item.strip().lower() for item in os.environ.get("OIDC_ALLOWED_EMAIL_DOMAINS", "").split(",") if item.strip()}
+OIDC_AUTO_CREATE_USERS = os.environ.get("OIDC_AUTO_CREATE_USERS", "1").strip().lower() in {"1", "true", "yes", "on"}
+OIDC_AUTO_LINK_BY_EMAIL = os.environ.get("OIDC_AUTO_LINK_BY_EMAIL", "0").strip().lower() in {"1", "true", "yes", "on"}
+OIDC_ALLOW_UNVERIFIED_EMAIL = os.environ.get("OIDC_ALLOW_UNVERIFIED_EMAIL", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+if OIDC_ENABLED and (not OIDC_DISCOVERY_URL or not OIDC_CLIENT_ID):
+    raise RuntimeError("OIDC authentication requires OIDC_ISSUER (or OIDC_DISCOVERY_URL) and OIDC_CLIENT_ID")
+if APP_ENV == "production":
+    insecure_values = {"", "replace-with-a-random-secret", "replace-with-a-long-random-secret"}
+    if JWT_SECRET in insecure_values or len(JWT_SECRET) < 32:
+        raise RuntimeError("Production requires a stable JWT_SECRET with at least 32 characters")
+    model_secret = os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY", "")
+    if model_secret in insecure_values or len(model_secret) < 32:
+        raise RuntimeError("Production requires MODEL_CONFIG_ENCRYPTION_KEY with at least 32 characters")
 SYNC_API_KEY = os.environ.get("SYNC_API_KEY", "")
 PUBLIC_DEMO_PROJECT_ID = os.environ.get("PUBLIC_DEMO_PROJECT_ID", "").strip()
 STAGES = ["CLARIFY", "INSIGHT", "MRD", "SOLUTION", "UX", "PRD"]
@@ -273,6 +315,17 @@ class UserAccount(Base):
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class ExternalIdentity(Base):
+    """Maps a standards-based identity provider subject to one local account."""
+    __tablename__ = "external_identities"
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_external_identity_issuer_subject"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    issuer: Mapped[str] = mapped_column(String(500))
+    subject: Mapped[str] = mapped_column(String(255))
+    provider: Mapped[str] = mapped_column(String(40), default="oidc")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 Base.metadata.create_all(engine)
 
 def ensure_legacy_schema() -> None:
@@ -472,18 +525,32 @@ class RegisterInput(BaseModel):
 class PasswordLoginInput(BaseModel):
     identifier: str = Field(min_length=2, max_length=254)
     password: str = Field(min_length=1, max_length=128)
-app = FastAPI(title="AI 产运协作工作台 API", version="2.1.0")
+app = FastAPI(title="AI Team Workspace API", version="2.2.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[],
-    allow_origin_regex=(
-        r"http://(?:(?:localhost|127\.0\.0\.1):\d+|(?:10|172|192)\.\d+\.\d+\.\d+:\d+)"
-        r"|https://[a-z0-9.-]+"
-    ),
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=JWT_SECRET,
+    session_cookie="ai_team_oidc_state",
+    same_site="lax",
+    https_only=COOKIE_SECURE,
+    max_age=600,
+)
+
+oauth = OAuth()
+if OIDC_ENABLED:
+    oauth.register(
+        name="oidc",
+        client_id=OIDC_CLIENT_ID,
+        client_secret=OIDC_CLIENT_SECRET or None,
+        server_metadata_url=OIDC_DISCOVERY_URL,
+        client_kwargs={"scope": OIDC_SCOPES, "code_challenge_method": "S256"},
+    )
 
 def data(value: Any): return {"code": 0, "message": "success", "data": value}
 def serialize(obj):
@@ -1335,7 +1402,7 @@ def decode_session_token(token: str) -> dict:
 
 
 def secure_cookie(request: Request) -> bool:
-    return request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+    return COOKIE_SECURE or request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
@@ -1354,8 +1421,20 @@ def verify_password(password: str, encoded: str) -> bool:
     except (ValueError, TypeError, binascii.Error):
         return False
 
-def account_session_payload(account: UserAccount) -> dict:
-    return {"user_id": account.id, "mis": account.username, "username": account.username, "email": account.email, "name": account.display_name, "avatar_url": None, "auth_provider": "local"}
+def account_session_payload(account: UserAccount, auth_provider: str = "local", avatar_url: str | None = None) -> dict:
+    return {"user_id": account.id, "mis": account.username, "username": account.username, "email": account.email, "name": account.display_name, "avatar_url": avatar_url, "auth_provider": auth_provider}
+
+def set_session_cookie(response: Response, request: Request, user: dict) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        make_session_token(user),
+        max_age=JWT_EXPIRE_HOURS * 3600,
+        httponly=True,
+        samesite=SESSION_COOKIE_SAMESITE,
+        secure=secure_cookie(request),
+        domain=SESSION_COOKIE_DOMAIN,
+        path="/",
+    )
 
 def get_current_user(request: Request, session: str | None = Cookie(default=None, alias=SESSION_COOKIE)) -> dict:
     if not session:
@@ -1752,11 +1831,67 @@ def create_task_record(db: Session, project: Project, agent_type: str, instructi
 def session_response(request: Request, account: UserAccount, message: str) -> JSONResponse:
     user = account_session_payload(account)
     response = JSONResponse(content={"code": 0, "message": message, "data": user})
-    response.set_cookie(SESSION_COOKIE, make_session_token(user), max_age=JWT_EXPIRE_HOURS * 3600, httponly=True, samesite="lax", secure=secure_cookie(request))
+    set_session_cookie(response, request, user)
     return response
+
+def normalized_oidc_username(value: str, subject: str) -> str:
+    candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip().lower()).strip(".-_")
+    if len(candidate) < 2:
+        candidate = f"oidc-{hashlib.sha256(subject.encode('utf-8')).hexdigest()[:12]}"
+    return candidate[:64]
+
+def unique_oidc_username(db: Session, requested: str, subject: str) -> str:
+    base = normalized_oidc_username(requested, subject)
+    if db.scalars(select(UserAccount).where(UserAccount.username == base)).first() is None:
+        return base
+    suffix = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:8]
+    candidate = f"{base[:55]}-{suffix}"
+    if db.scalars(select(UserAccount).where(UserAccount.username == candidate)).first() is None:
+        return candidate
+    for counter in range(2, 1000):
+        candidate = f"{base[:50]}-{suffix}-{counter}"
+        if db.scalars(select(UserAccount).where(UserAccount.username == candidate)).first() is None:
+            return candidate
+    raise ValueError("OIDC_USERNAME_EXHAUSTED")
+
+def frontend_auth_redirect(status: str, detail: str = "") -> str:
+    query = {"auth": status}
+    if detail:
+        query["detail"] = detail
+    return f"{APP_FRONTEND_URL}/?{urlencode(query)}"
+
+def oidc_profile(userinfo: dict[str, Any]) -> dict[str, str]:
+    subject = str(userinfo.get("sub") or "").strip()
+    email = str(userinfo.get(OIDC_EMAIL_CLAIM) or "").strip().lower()
+    if not subject:
+        raise ValueError("OIDC_SUBJECT_MISSING")
+    if not email or "@" not in email:
+        raise ValueError("OIDC_EMAIL_MISSING")
+    if userinfo.get("email_verified") is False and not OIDC_ALLOW_UNVERIFIED_EMAIL:
+        raise ValueError("OIDC_EMAIL_NOT_VERIFIED")
+    domain = email.rsplit("@", 1)[1]
+    if OIDC_ALLOWED_EMAIL_DOMAINS and domain not in OIDC_ALLOWED_EMAIL_DOMAINS:
+        raise ValueError("OIDC_EMAIL_DOMAIN_NOT_ALLOWED")
+    requested_username = str(userinfo.get(OIDC_USERNAME_CLAIM) or email.split("@", 1)[0]).strip()
+    display_name = str(userinfo.get(OIDC_NAME_CLAIM) or requested_username or email).strip()[:80]
+    avatar_url = str(userinfo.get("picture") or "").strip()
+    return {"subject": subject, "email": email, "username": requested_username, "display_name": display_name, "avatar_url": avatar_url}
+
+@app.get("/auth/config")
+def auth_config():
+    """Public, non-secret authentication capabilities used by the sign-in page."""
+    return data({
+        "mode": AUTH_MODE,
+        "local_login_enabled": LOCAL_LOGIN_ENABLED,
+        "local_registration_enabled": LOCAL_REGISTRATION_ENABLED,
+        "oidc_enabled": OIDC_ENABLED,
+        "oidc_provider_name": OIDC_PROVIDER_NAME if OIDC_ENABLED else "",
+    })
 
 @app.post("/auth/register")
 def register_account(body: RegisterInput, request: Request):
+    if not LOCAL_REGISTRATION_ENABLED:
+        raise HTTPException(403, "LOCAL_REGISTRATION_DISABLED")
     username = body.username.strip().lower()
     email = body.email.strip().lower()
     with Session(engine) as db:
@@ -1775,6 +1910,8 @@ def register_account(body: RegisterInput, request: Request):
 
 @app.post("/auth/login")
 def password_login(body: PasswordLoginInput, request: Request):
+    if not LOCAL_LOGIN_ENABLED:
+        raise HTTPException(403, "LOCAL_LOGIN_DISABLED")
     identifier = body.identifier.strip().lower()
     with Session(engine) as db:
         account = db.scalars(select(UserAccount).where(or_(UserAccount.username == identifier, UserAccount.email == identifier))).first()
@@ -1782,16 +1919,74 @@ def password_login(body: PasswordLoginInput, request: Request):
             raise HTTPException(401, "INVALID_CREDENTIALS")
         return session_response(request, account, "logged in")
 
+@app.get("/auth/oidc/login")
+async def oidc_login(request: Request):
+    if not OIDC_ENABLED:
+        raise HTTPException(404, "OIDC_NOT_CONFIGURED")
+    client = oauth.create_client("oidc")
+    if client is None:
+        raise HTTPException(503, "OIDC_CLIENT_UNAVAILABLE")
+    redirect_uri = OIDC_REDIRECT_URI or str(request.url_for("oidc_callback"))
+    return await client.authorize_redirect(request, redirect_uri)
+
+@app.get("/auth/oidc/callback")
+async def oidc_callback(request: Request):
+    if not OIDC_ENABLED:
+        raise HTTPException(404, "OIDC_NOT_CONFIGURED")
+    client = oauth.create_client("oidc")
+    if client is None:
+        raise HTTPException(503, "OIDC_CLIENT_UNAVAILABLE")
+    try:
+        token = await client.authorize_access_token(request)
+        raw_userinfo = token.get("userinfo")
+        if not raw_userinfo:
+            raw_userinfo = await client.userinfo(token=token)
+        profile = oidc_profile(dict(raw_userinfo))
+        issuer = OIDC_ISSUER or OIDC_DISCOVERY_URL
+        with Session(engine) as db:
+            identity = db.scalars(select(ExternalIdentity).where(ExternalIdentity.issuer == issuer, ExternalIdentity.subject == profile["subject"])).first()
+            account = db.get(UserAccount, identity.user_id) if identity else None
+            if account is None and identity is not None:
+                raise ValueError("OIDC_ACCOUNT_NOT_FOUND")
+            if account is None:
+                account = db.scalars(select(UserAccount).where(UserAccount.email == profile["email"])).first()
+                if account is not None and not OIDC_AUTO_LINK_BY_EMAIL:
+                    raise ValueError("OIDC_ACCOUNT_LINK_REQUIRED")
+                if account is None:
+                    if not OIDC_AUTO_CREATE_USERS:
+                        raise ValueError("OIDC_USER_PROVISIONING_DISABLED")
+                    account = UserAccount(
+                        id=str(uuid4()),
+                        username=unique_oidc_username(db, profile["username"], profile["subject"]),
+                        email=profile["email"],
+                        display_name=profile["display_name"],
+                        password_hash="",
+                    )
+                    db.add(account)
+                    db.flush()
+                db.add(ExternalIdentity(id=str(uuid4()), user_id=account.id, issuer=issuer, subject=profile["subject"], provider="oidc"))
+            if account.status != "ACTIVE":
+                raise ValueError("ACCOUNT_DISABLED")
+            db.commit()
+            user = account_session_payload(account, "oidc", profile["avatar_url"] or None)
+        response = RedirectResponse(frontend_auth_redirect("success"), status_code=302)
+        set_session_cookie(response, request, user)
+        return response
+    except (OAuthError, ValueError, IntegrityError) as error:
+        detail = getattr(error, "error", None) or str(error) or "OIDC_LOGIN_FAILED"
+        return RedirectResponse(frontend_auth_redirect("error", detail[:120]), status_code=302)
+
 @app.get("/auth/me")
 def auth_me(current_user: dict = Depends(get_current_user)):
     """返回当前登录用户基础信息。"""
     return data(current_user)
 
 @app.post("/auth/logout")
-def auth_logout():
+def auth_logout(request: Request):
     """清除 session cookie"""
+    request.session.clear()
     response = JSONResponse(content={"code": 0, "message": "logged out"})
-    response.delete_cookie(SESSION_COOKIE)
+    response.delete_cookie(SESSION_COOKIE, domain=SESSION_COOKIE_DOMAIN, path="/")
     return response
 
 # ─── 业务路由 ─────────────────────────────────────────────────────────────────

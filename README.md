@@ -6,7 +6,8 @@
 
 ## 特性
 
-- **独立账号体系**：用户可直接注册、登录和退出，无需企业 SSO。
+- **可配置账号体系**：支持本地注册登录、仅 SSO，或两者并存；公开注册可单独关闭。
+- **通用 OIDC SSO**：通过 OpenID Connect Discovery 接入 Keycloak、Authentik、Okta、Auth0、Microsoft Entra ID、Google Workspace 等标准身份提供方。
 - **多模型网关**：支持 OpenAI Responses、OpenAI Chat Completions、Azure OpenAI、Anthropic、Gemini、Ollama，以及 OpenAI-compatible 服务。
 - **广泛模型兼容**：可连接 DeepSeek、通义千问、Kimi、智谱 GLM、MiniMax、OpenRouter、Groq、Together、Mistral、xAI、SiliconFlow、vLLM、LM Studio 等。
 - **多 Agent 工作流**：内置需求澄清、洞察、MRD、方案、UX、PRD、评审 Agent，也可以创建自定义 Agent。
@@ -71,7 +72,7 @@ Agent 可使用 `IDENTITY.md`、`SOUL.md` 和 `AGENT.md` 管理角色定义。�
 Browser (React + Vite)
         │
         ▼
-FastAPI ── Account / Project / Workflow / Skill APIs
+FastAPI ── Local Account / OIDC SSO / Project / Workflow / Skill APIs
         │
         ├── Model Gateway
         │   ├── OpenAI Responses / Chat Completions
@@ -85,6 +86,30 @@ FastAPI ── Account / Project / Workflow / Skill APIs
 ```
 
 ## 快速开始
+
+### 使用 Docker Compose（推荐）
+
+```bash
+cp .env.example .env
+```
+
+至少修改 `.env` 中的三个值：
+
+```dotenv
+POSTGRES_PASSWORD=change-this-database-password
+JWT_SECRET=change-this-to-at-least-32-random-characters
+MODEL_CONFIG_ENCRYPTION_KEY=change-this-to-another-32-character-secret
+```
+
+启动：
+
+```bash
+docker compose up -d --build
+```
+
+打开 <http://localhost:3000>。默认使用 PostgreSQL 持久化数据和本地注册登录。
+
+### 本地开发
 
 ### 环境要求
 
@@ -129,7 +154,55 @@ VITE_API_BASE_URL=http://localhost:8000/api/v1 npm run dev
 
 打开 <http://localhost:5173>，注册账号后即可使用。
 
-### 3. 配置模型
+### 3. 配置认证
+
+认证模式由 `AUTH_MODE` 控制：
+
+| 值 | 行为 |
+| --- | --- |
+| `local` | 只使用本地账号。 |
+| `oidc` | 只使用组织 SSO。 |
+| `mixed` | 同时显示 SSO 和本地账号登录。 |
+
+本地账号可进一步设置：
+
+```dotenv
+AUTH_MODE=local
+LOCAL_LOGIN_ENABLED=1
+LOCAL_REGISTRATION_ENABLED=1
+```
+
+关闭公开注册时，将 `LOCAL_REGISTRATION_ENABLED=0`。
+
+#### 配置 OIDC SSO
+
+在身份提供方中创建一个 Web/OIDC Client，登录回调地址设为：
+
+```text
+https://your-domain.example/auth/oidc/callback
+```
+
+然后配置：
+
+```dotenv
+AUTH_MODE=mixed
+OIDC_PROVIDER_NAME=Company SSO
+OIDC_ISSUER=https://id.example.com/realms/company
+OIDC_CLIENT_ID=ai-team-workspace
+OIDC_CLIENT_SECRET=replace-with-client-secret
+OIDC_REDIRECT_URI=https://your-domain.example/auth/oidc/callback
+OIDC_ALLOWED_EMAIL_DOMAINS=example.com
+OIDC_AUTO_CREATE_USERS=1
+OIDC_AUTO_LINK_BY_EMAIL=0
+```
+
+`OIDC_ISSUER` 默认通过 `/.well-known/openid-configuration` 自动发现授权、Token 和用户信息端点。如果你的提供方使用特殊发现地址，可直接设置 `OIDC_DISCOVERY_URL`。
+
+SSO 账号默认使用 `sub` 作为稳定外部身份，并读取 `preferred_username`、`email`、`name` 和 `picture`。可通过 `OIDC_USERNAME_CLAIM`、`OIDC_EMAIL_CLAIM` 和 `OIDC_NAME_CLAIM` 修改映射。
+
+> `OIDC_AUTO_LINK_BY_EMAIL=1` 会将首次 SSO 登录关联到相同邮箱的本地账号。只有在信任 IdP 已验证邮箱时才应开启。
+
+### 4. 配置模型
 
 登录后进入：
 
@@ -212,13 +285,15 @@ npm run build
 ## 安全说明
 
 - 生产环境必须设置稳定且不同的 `JWT_SECRET` 与 `MODEL_CONFIG_ENCRYPTION_KEY`。
+- 生产环境使用 `APP_ENV=production`、HTTPS 和 `COOKIE_SECURE=1`；服务会拒绝明显的默认密钥。
+- CORS 只允许 `CORS_ORIGINS` 显式列出的前端来源。
 - 不要提交 `.env`、数据库文件、模型密钥或构建产物。
 - 面向公网部署时，建议在反向代理层启用 HTTPS、请求限流和安全响应头。
 - 用户提供的模型 Base URL 会由后端访问；多租户部署应额外配置网络出口和 SSRF 防护策略。
 
 ## 贡献
 
-欢迎提交 Issue 和 Pull Request。建议在提交前运行后端测试、前端类型检查和生产构建。
+欢迎提交 Issue 和 Pull Request。请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 和 [SECURITY.md](SECURITY.md)。GitHub Actions 会自动运行后端测试、前端类型检查和生产构建。
 
 ## License
 
