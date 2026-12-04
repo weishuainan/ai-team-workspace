@@ -9,7 +9,7 @@ python-jose[cryptography]>=3.5,<4
 cryptography>=42,<47
 authlib>=1.4,<2
 itsdangerous>=2.2,<3
-python-dotenv==1.0.1
+python-dotenv==1.2.4
 pypdf>=5.0,<7
 psycopg[binary]>=3.1,<4
 pymysql>=1.1,<2
